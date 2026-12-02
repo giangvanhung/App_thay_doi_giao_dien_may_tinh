@@ -10,4 +10,4 @@ Dock desktop cho Windows 10. Thoát phiên bản đang chạy trước khi mở 
 | `docs/USER-GUIDE.md` | Cách dùng và khôi phục thanh tác vụ |
 | `Build.cmd` | Biên dịch bản chạy bằng .NET Framework trên Windows |
 
-Tệp `WaveDock.exe` ở thư mục gốc là bản cũ, được giữ tại chỗ vì đang được một tiến trình sử dụng.
+Bản cũ nằm trong `dist/legacy/WaveDock.exe`.
