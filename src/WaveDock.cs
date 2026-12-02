@@ -15,10 +15,12 @@ static class Native
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindow callback, IntPtr state);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr parameter, IntPtr data);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, StringBuilder text, int capacity);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string title);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
@@ -73,14 +75,58 @@ static class Program
             return;
         }
 
-        bool first;
-        using (var singleInstance = new Mutex(true, @"Local\WaveDock", out first))
+        using (var singleInstance = new Mutex(false, @"Local\WaveDock"))
         {
-            if (!first) return;
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new Dock(args.Length == 1 && args[0] == StartupSettings.LoginArgument));
+            if (!AcquireInstance(singleInstance, 0))
+            {
+                // A login shortcut must never replace a version that is already open.
+                if (args.Length != 0 || !CloseOlderInstance()) return;
+                if (!AcquireInstance(singleInstance, 8000))
+                {
+                    MessageBox.Show("WaveDock cũ vẫn đang đóng. Hãy thử mở bản mới lại sau.", "WaveDock");
+                    return;
+                }
+            }
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new Dock(args.Length == 1 && args[0] == StartupSettings.LoginArgument));
+            }
+            finally { singleInstance.ReleaseMutex(); }
         }
+    }
+
+    static bool AcquireInstance(Mutex instance, int timeout)
+    {
+        try { return instance.WaitOne(timeout); }
+        catch (AbandonedMutexException) { return true; }
+    }
+
+    static int ReleaseNumber(string executable)
+    {
+        string name = Path.GetFileNameWithoutExtension(executable);
+        int version;
+        if (string.Equals(name, "WaveDock", StringComparison.OrdinalIgnoreCase)) return 0;
+        if (name != null && name.StartsWith("WaveDock-v", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(name.Substring(10), out version) && version > 0) return version;
+        return -1;
+    }
+
+    static bool CloseOlderInstance()
+    {
+        int currentVersion = ReleaseNumber(Application.ExecutablePath);
+        if (currentVersion <= 0) return false;
+
+        var title = new StringBuilder(32);
+        foreach (var window in Native.Windows())
+        {
+            if (Native.GetWindowText(window, title, title.Capacity) != 8 || title.ToString() != "WaveDock") continue;
+            int olderVersion = ReleaseNumber(Native.ImagePath(Native.Owner(window)));
+            if (olderVersion >= 0 && olderVersion < currentVersion)
+                return Native.PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+        }
+        return false;
     }
 
     static void Watch(int owner, string channel)
@@ -129,7 +175,22 @@ static class Program
 
 sealed partial class Dock : Form
 {
-    const int DockHeight = 62;
+    const int DockHeight = 42;
+    const double GlassOpacity = 0.48;
+    static readonly Color GlassKey = Color.FromArgb(234, 238, 243);
+    const int DockButtonHeight = 36;
+    const int DockIconSize = 26;
+    static readonly string ExplorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+    static Color GlassSurface;
+    static Color GlassInk;
+    static Color GlassHover;
+    static Color GlassPressed;
+    static Color ActiveInk;
+    static bool DarkPalette;
+    int themeChoice;
+    readonly GlassBackdrop backdrop;
+    readonly Button gear = new DockButton();
+    readonly Font gearFont = new Font("Segoe MDL2 Assets", 12);
 
     sealed class AppWindow
     {
@@ -140,7 +201,7 @@ sealed partial class Dock : Form
     }
 
     readonly FlowLayoutPanel apps = new FlowLayoutPanel();
-    readonly Button mode = new Button();
+    readonly Button mode = new DockButton();
     readonly System.Windows.Forms.Timer edgeTimer = new System.Windows.Forms.Timer();
     readonly Stopwatch pointerDwell = new Stopwatch();
     bool autoHide = true;
@@ -157,27 +218,34 @@ sealed partial class Dock : Form
     EventWaitHandle stop, pulse, tray;
     List<AppWindow> windows = new List<AppWindow>();
     string layout;
+    IntPtr foregroundApp;
+    readonly HashSet<IntPtr> attentionWindows = new HashSet<IntPtr>();
+    static readonly Color AttentionFill = Color.FromArgb(255, 216, 155);
+    static readonly Color AttentionInk = Color.FromArgb(139, 67, 10);
+    readonly Dictionary<string, int> appStates = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<Button, string> appButtons = new Dictionary<Button, string>();
 
     public Dock(bool login = false, StartupSettings startupSettings = null)
     {
+        ReadThemeChoice();
+        SetPalette(ResolveDarkPalette());
         startup = startupSettings ?? new StartupSettings(Application.ExecutablePath);
         Text = "WaveDock";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
         TopMost = true;
-        BackColor = Surface;
-        Opacity = 0.88;
-        ForeColor = Color.White;
+        BackColor = GlassKey;
+        TransparencyKey = GlassKey;
+        ForeColor = GlassInk;
         Font = new Font("Segoe UI", 10);
         ClientSize = new Size(420, DockHeight);
-        Padding = new Padding(14, 8, 14, 8);
+        Padding = new Padding(8, 3, 8, 3);
         AutoScaleMode = AutoScaleMode.Dpi;
         KeyPreview = true;
         try
         {
             if (File.Exists(pinFile)) pins.AddRange(File.ReadAllLines(pinFile).Where(File.Exists));
-            else pins.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -191,34 +259,69 @@ sealed partial class Dock : Form
         apps.Dock = DockStyle.Fill;
         apps.WrapContents = false;
         apps.AutoScroll = true;
+        Configure(gear, "", 40);
+        gear.Tag = "\uE713";
+        gear.Paint += DrawSystemGlyph;
+        gear.Font = gearFont;
+        gear.Dock = DockStyle.Right;
+        ConfigureBackgroundAppsMenu();
+        gear.ContextMenuStrip = backgroundAppsMenu;
+        gear.Click += delegate
+        {
+            if (systemBar != null && systemBar.Visible) systemBar.Hide();
+            else ShowSystemBar();
+            UpdateGear();
+        };
+        UpdateGear();
         Controls.Add(apps);
+        Controls.Add(gear);
         Controls.Add(mode);
+        backdrop = GlassBackdrop.Attach(this);
         var commands = new ContextMenuStrip();
         commands.Items.Add("Tìm ứng dụng", null, delegate { OpenLauncher(0); });
         commands.Items.Add("Cửa sổ đang mở", null, delegate { OpenLauncher(1); });
         commands.Items.Add("Công cụ Windows", null, delegate { OpenLauncher(2); });
         commands.Items.Add("Ghim ứng dụng...", null, delegate { Browse(); });
-        var hideOption = new ToolStripMenuItem("Tự ẩn khi bật Dock") { Checked = true, CheckOnClick = true };
+        var hideOption = new ToolStripMenuItem("Ghim Dock luôn hiện") { CheckOnClick = true };
         hideOption.CheckedChanged += delegate
         {
-            autoHide = hideOption.Checked;
+            autoHide = !hideOption.Checked;
             pointerDwell.Reset();
+            edgeTimer.Enabled = autoHide && watcher != null;
             if (!autoHide) RevealDock();
         };
         commands.Items.Add(hideOption);
-        var systemBarOption = new ToolStripMenuItem("Hiện thanh điều khiển hệ thống") { Checked = true, CheckOnClick = true };
+        var systemBarOption = new ToolStripMenuItem("Hiện nút điều khiển hệ thống") { Checked = true, CheckOnClick = true };
         systemBarOption.CheckedChanged += delegate
         {
             showSystemBar = systemBarOption.Checked;
-            if (watcher == null) return;
-            if (showSystemBar) ShowSystemBar();
-            else
+            gear.Visible = showSystemBar;
+            if (!showSystemBar)
             {
                 if (trayAccess != null) SetTrayAccess(false);
                 CloseSystemBar();
             }
+            PlaceDock();
         };
         commands.Items.Add(systemBarOption);
+        var themeMenu = new ToolStripMenuItem("Giao diện");
+        string[] themes = { "Theo Windows", "Sáng", "Tối" };
+        for (int i = 0; i < themes.Length; i++)
+        {
+            int choice = i;
+            themeMenu.DropDownItems.Add(themes[i], null, delegate
+            {
+                themeChoice = choice;
+                ApplyPalette();
+                ApplyStartupChange(SaveThemeChoice);
+            });
+        }
+        themeMenu.DropDownOpening += delegate
+        {
+            for (int i = 0; i < themes.Length; i++)
+                ((ToolStripMenuItem)themeMenu.DropDownItems[i]).Checked = i == themeChoice;
+        };
+        commands.Items.Add(themeMenu);
         var launchAtLogin = new ToolStripMenuItem("Khởi động cùng Windows");
         launchAtLogin.Click += delegate { ApplyStartupChange(delegate { startup.LaunchAtLogin = !startup.LaunchAtLogin; }); };
         var autoDock = new ToolStripMenuItem("Tự bật Dock khi đăng nhập");
@@ -246,7 +349,11 @@ sealed partial class Dock : Form
             if (pulse != null) pulse.Set();
             TryActivateAtLogin();
             RefreshSystemBar();
-            if (Visible) RefreshApps();
+            if (Visible)
+            {
+                RefreshApps();
+                RefreshAppIndicators();
+            }
             PlaceDock();
         };
         edgeTimer.Interval = 100;
@@ -255,16 +362,25 @@ sealed partial class Dock : Form
         {
             RefreshApps();
             PlaceDock();
+            RefreshAppIndicators();
             timer.Start();
+            edgeTimer.Enabled = autoHide && watcher != null;
             if (login) ReportSettingsError(delegate
             {
                 if (startup.ShouldActivate(true)) loginWait = Stopwatch.StartNew();
             });
         };
+        VisibleChanged += delegate
+        {
+            if (!Visible && systemBar != null) systemBar.Hide();
+            UpdateGear();
+        };
         FormClosing += delegate { timer.Stop(); edgeTimer.Stop(); RestoreTaskbar(); };
         FormClosed += delegate
         {
             foreach (var icon in icons.Values) if (icon != null) icon.Dispose();
+            backgroundAppsMenu.Dispose();
+            gearFont.Dispose();
             tips.Dispose();
             timer.Dispose();
             edgeTimer.Dispose();
@@ -282,10 +398,12 @@ sealed partial class Dock : Form
 
     void DrawModeIcon(object sender, PaintEventArgs e)
     {
-        int x = (mode.Width - 20) / 2;
+        using (var divider = new Pen(GlassPressed))
+            e.Graphics.DrawLine(divider, 2, 11, 2, mode.Height - 11);
+        int x = (mode.Width - 20) / 2 + 2;
         int y = (mode.Height - 16) / 2;
         e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        using (var pen = new Pen(watcher == null ? mode.ForeColor : Accent, 1.6f))
+        using (var pen = new Pen(watcher == null ? mode.ForeColor : ActiveInk, 1.6f))
         {
             e.Graphics.DrawRectangle(pen, x + 1, y + 1, 18, 14);
             e.Graphics.DrawLine(pen, x + 1, y + 11, x + 19, y + 11);
@@ -352,8 +470,7 @@ sealed partial class Dock : Form
             UpdateModeButton();
             pointerDwell.Reset();
             PlaceDock();
-            edgeTimer.Start();
-            if (showSystemBar) ShowSystemBar();
+            edgeTimer.Enabled = autoHide;
         }
         catch (Exception error)
         {
@@ -388,6 +505,16 @@ sealed partial class Dock : Form
         PlaceDock();
     }
 
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var parameters = base.CreateParams;
+            parameters.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+            return parameters;
+        }
+    }
+
     protected override bool ShowWithoutActivation { get { return true; } }
 
     void RevealDock()
@@ -396,17 +523,25 @@ sealed partial class Dock : Form
         if (!Visible) RefreshApps();
         PlaceDock();
         if (!Visible) Show();
+        RefreshAppIndicators();
     }
 
     void UpdateAutoHide(Point cursor)
     {
         if (watcher == null || !autoHide || trayAccess != null) return;
         var screen = Screen.PrimaryScreen.Bounds;
-        var dockZone = Rectangle.FromLTRB(Left - 12, Top - 8, Right + 12, screen.Bottom);
-        var edgeZone = Rectangle.FromLTRB(Left, screen.Bottom - 3, Right, screen.Bottom);
+        const int sideMargin = 32;
+        const int edgeDepth = 12;
+        int left = Math.Max(screen.Left, Left - sideMargin);
+        int right = Math.Min(screen.Right, Right + sideMargin);
+        var dockZone = Rectangle.FromLTRB(left, Top - 8, right, screen.Bottom);
+        var edgeZone = Rectangle.FromLTRB(left, screen.Bottom - edgeDepth, right, screen.Bottom);
+        if (systemBar != null && systemBar.Visible)
+            dockZone = Rectangle.Union(dockZone, Rectangle.Inflate(systemBar.Bounds, 6, 4));
         bool shouldChange = Visible
-            ? !dockZone.Contains(cursor) && !ownedDialogOpen && (launcher == null || !launcher.Visible)
-                && !ContextMenuStrip.Visible && !apps.Controls.Cast<Control>().Any(control => control.ContextMenuStrip != null && control.ContextMenuStrip.Visible)
+            ? attentionWindows.Count == 0 && !dockZone.Contains(cursor) && !ownedDialogOpen && (launcher == null || !launcher.Visible)
+                && (systemBar == null || !systemBar.KeyboardMenuOpen)
+                && !backgroundAppsMenu.Visible && !ContextMenuStrip.Visible && !apps.Controls.Cast<Control>().Any(control => control.ContextMenuStrip != null && control.ContextMenuStrip.Visible)
             : edgeZone.Contains(cursor);
         if (!shouldChange) { pointerDwell.Reset(); return; }
         if (!pointerDwell.IsRunning) pointerDwell.Start();
@@ -419,32 +554,151 @@ sealed partial class Dock : Form
     void PlaceDock()
     {
         var screen = Screen.PrimaryScreen;
-        var area = watcher == null ? screen.WorkingArea : screen.Bounds;
-        int width = Math.Min(area.Width, Math.Max(250, apps.Controls.Count * 56 + 154));
+        var area = watcher == null || trayAccess != null ? screen.WorkingArea : screen.Bounds;
         int contentWidth = apps.Controls.Cast<Control>().Sum(control => control.Width + control.Margin.Horizontal);
-        int height = DockHeight + (contentWidth + mode.Width + Padding.Horizontal > width ? SystemInformation.HorizontalScrollBarHeight : 0);
-        Bounds = new Rectangle(area.Left + (area.Width - width) / 2, area.Bottom - height - 10, width, height);
+        int requiredWidth = contentWidth + mode.Width + (showSystemBar ? gear.Width : 0) + Padding.Horizontal;
+        int width = Math.Min(area.Width, Math.Max(156, requiredWidth + 4));
+        int height = DockHeight + (requiredWidth > width ? SystemInformation.HorizontalScrollBarHeight : 0);
+        Bounds = new Rectangle(area.Left + (area.Width - width) / 2, area.Bottom - height - 6, width, height);
+        if (systemBar != null) systemBar.PlaceAboveDock();
     }
 
-    void Configure(Button button, string label, int width)
+    string ThemeFile { get { return Path.Combine(Path.GetDirectoryName(pinFile), "theme.txt"); } }
+
+    void ReadThemeChoice()
+    {
+        try
+        {
+            int saved;
+            if (File.Exists(ThemeFile) && int.TryParse(File.ReadAllText(ThemeFile), out saved) && saved >= 0 && saved <= 2)
+                themeChoice = saved;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    void SaveThemeChoice()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(ThemeFile));
+        File.WriteAllText(ThemeFile, themeChoice.ToString());
+    }
+
+    bool ResolveDarkPalette()
+    {
+        if (themeChoice != 0) return themeChoice == 2;
+        const string key = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        try { return Equals(Microsoft.Win32.Registry.GetValue(key, "SystemUsesLightTheme", 1), 0); }
+        catch (System.Security.SecurityException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    static void SetPalette(bool dark)
+    {
+        DarkPalette = dark;
+        GlassSurface = dark ? Color.FromArgb(27, 34, 49) : Color.FromArgb(240, 245, 253);
+        GlassInk = dark ? Color.FromArgb(239, 244, 252) : Color.FromArgb(27, 40, 61);
+        GlassHover = dark ? Color.FromArgb(50, 64, 85) : Color.FromArgb(204, 222, 247);
+        GlassPressed = dark ? Color.FromArgb(62, 82, 111) : Color.FromArgb(183, 209, 243);
+        ActiveInk = dark ? Color.FromArgb(151, 205, 255) : Color.FromArgb(32, 84, 161);
+    }
+
+    void ApplyPalette()
+    {
+        bool dark = ResolveDarkPalette();
+        if (dark == DarkPalette || IsDisposed || Disposing) return;
+        SetPalette(dark);
+        backdrop.ApplyPalette();
+        StyleGlassButton(mode);
+        StyleGlassButton(gear);
+        foreach (Button button in apps.Controls)
+        {
+            StyleGlassButton(button);
+            button.AccessibleDescription = "";
+            button.Invalidate();
+        }
+        RefreshAppIndicators();
+        UpdateGear();
+        Invalidate(true);
+        if (systemBar != null) systemBar.ApplyPalette();
+        if (launcher != null) { launcher.Dispose(); launcher = null; }
+    }
+
+    void UpdateGear()
+    {
+        bool open = systemBar != null && systemBar.Visible;
+        gear.AccessibleName = open ? "Đóng điều khiển hệ thống" : "Mở điều khiển hệ thống";
+        gear.BackColor = open ? GlassHover : Color.Transparent;
+        tips.SetToolTip(gear, gear.AccessibleName);
+    }
+
+    static void Configure(Button button, string label, int width)
     {
         button.Text = label;
-        button.Size = new Size(width, 46);
-        button.FlatAppearance.MouseOverBackColor = HoverSurface;
-        button.FlatAppearance.MouseDownBackColor = Color.FromArgb(87, 90, 105);
+        button.Size = new Size(width, DockButtonHeight);
         button.Margin = new Padding(3, 0, 3, 0);
         button.FlatStyle = FlatStyle.Flat;
         button.Cursor = Cursors.Hand;
-        button.FlatAppearance.BorderColor = Color.FromArgb(118, 121, 136);
-        button.BackColor = Tile;
-        button.ForeColor = Color.White;
+        button.FlatAppearance.BorderSize = 0;
+        button.UseVisualStyleBackColor = false;
+        button.AutoEllipsis = true;
+        StyleGlassButton(button);
+        button.SizeChanged += RoundGlassPanel;
+        RoundGlassPanel(button, EventArgs.Empty);
     }
 
-    void RefreshApps()
+    sealed class DockButton : Button
+    {
+        protected override bool ShowFocusCues { get { return false; } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (!Focused || !base.ShowFocusCues || Width < 8 || Height < 8) return;
+            using (var pen = new Pen(ActiveInk))
+            using (var outline = GlassOutline(Rectangle.Inflate(ClientRectangle, -3, -3), 22))
+                e.Graphics.DrawPath(pen, outline);
+        }
+    }
+
+    static void DrawSystemGlyph(object sender, PaintEventArgs e)
+    {
+        var button = (Button)sender;
+        var glyph = button.Tag as string;
+        if (string.IsNullOrEmpty(glyph)) return;
+        e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
+        using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        using (var brush = new SolidBrush(button.ForeColor))
+            e.Graphics.DrawString(glyph, button.Font, brush, button.ClientRectangle, format);
+    }
+
+    static void StyleGlassButton(Button button)
+    {
+        button.BackColor = Color.Transparent;
+        button.ForeColor = GlassInk;
+        button.FlatAppearance.MouseOverBackColor = GlassHover;
+        button.FlatAppearance.MouseDownBackColor = GlassPressed;
+    }
+
+    static void DrawLauncherIcon(object sender, PaintEventArgs e)
+    {
+        var button = (Button)sender;
+        int x = (button.Width - 18) / 2;
+        int y = (button.Height - 18) / 2;
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using (var pen = new Pen(button.ForeColor, 1.5f))
+        {
+            for (int row = 0; row < 2; row++)
+                for (int column = 0; column < 2; column++)
+                    e.Graphics.DrawRectangle(pen, x + column * 11, y + row * 11, 6, 6);
+        }
+    }
+
+    void RefreshApps(bool updateLayout = true)
     {
         var current = new List<AppWindow>();
         var liveProcesses = new HashSet<int>();
         var title = new StringBuilder(512);
+        var windowClass = new StringBuilder(64);
         foreach (var window in Native.Windows())
         {
             if (!Native.IsWindowVisible(window) || Native.GetWindow(window, 4) != IntPtr.Zero) continue;
@@ -460,17 +714,25 @@ sealed partial class Dock : Form
                 path = Native.ImagePath(id);
                 processPaths[id] = path;
             }
-            current.Add(new AppWindow { Handle = window, ProcessId = id, Title = title.ToString(), Path = path });
+            if (Same(path, ExplorerPath))
+            {
+                Native.GetClassName(window, windowClass, windowClass.Capacity);
+                if (windowClass.ToString() != "CabinetWClass" && windowClass.ToString() != "ExploreWClass") continue;
+            }
+            var entry = new AppWindow { Handle = window, ProcessId = id, Title = title.ToString(), Path = path };
+            current.Add(entry);
         }
         foreach (int id in processPaths.Keys.Where(id => !liveProcesses.Contains(id)).ToArray()) processPaths.Remove(id);
         windows = current;
-        var keys = pins.Concat(windows.Select(Key)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var signature = string.Join("\n", keys.Select(key => key + "|" + windows.Count(window => Same(Key(window), key))));
+        if (!updateLayout) return;
+        var keys = new[] { ExplorerPath }.Concat(pins).Concat(windows.Select(Key)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var signature = string.Join("\n", keys);
         if (signature == layout || ContextMenuStrip.Visible || apps.Controls.Cast<Control>().Any(control => control.ContextMenuStrip != null && control.ContextMenuStrip.Visible)) return;
         layout = signature;
         apps.SuspendLayout();
         try
         {
+            appButtons.Clear();
             foreach (Control control in apps.Controls.Cast<Control>().ToArray())
             {
                 if (control.ContextMenuStrip != null) control.ContextMenuStrip.Dispose();
@@ -483,11 +745,19 @@ sealed partial class Dock : Form
                 if (icons[key] != null) icons[key].Dispose();
                 icons.Remove(key);
             }
-            var search = new Button { Name = "SearchApps" };
-            Configure(search, "Ứng dụng", 88);
-            search.BackColor = Color.FromArgb(68, 71, 86);
+            var search = new DockButton { Name = "SearchApps" };
+            Configure(search, "", 44);
+            search.AccessibleName = "Tìm ứng dụng";
+            search.Paint += DrawLauncherIcon;
             tips.SetToolTip(search, shortcutRegistered ? "Tìm ứng dụng (Ctrl+Alt+Space)" : "Tìm ứng dụng");
-            search.Click += delegate { OpenLauncher(0); };
+            var searchMenu = new ContextMenuStrip();
+            searchMenu.Items.Add("Ghim ứng dụng…", null, delegate { Browse(); });
+            search.ContextMenuStrip = searchMenu;
+            search.Click += delegate
+            {
+                if (launcher != null && launcher.Visible) launcher.Hide();
+                else OpenLauncher(0);
+            };
             apps.Controls.Add(search);
             foreach (var key in keys) AddApp(key);
         }
@@ -499,13 +769,11 @@ sealed partial class Dock : Form
 
     void AddApp(string key)
     {
-        var matching = windows.Where(window => Same(Key(window), key)).ToList();
         bool launchable = !key.StartsWith("#", StringComparison.Ordinal);
-        string label = launchable ? Path.GetFileNameWithoutExtension(key) : matching[0].Title;
-        var button = new Button();
-        Configure(button, label.Substring(0, 1).ToUpperInvariant(), 48);
-        button.FlatAppearance.BorderSize = 0;
-        button.BackColor = Color.Transparent;
+        bool isExplorer = Same(key, ExplorerPath);
+        string label = isExplorer ? "File Explorer" : launchable ? Path.GetFileNameWithoutExtension(key) : windows.Find(window => Same(Key(window), key)).Title;
+        var button = new DockButton();
+        Configure(button, label.Substring(0, 1).ToUpperInvariant(), 44);
         button.AccessibleName = label;
         tips.SetToolTip(button, label);
         if (launchable)
@@ -513,34 +781,20 @@ sealed partial class Dock : Form
             Bitmap bitmap;
             if (!icons.TryGetValue(key, out bitmap))
             {
-                try { using (var icon = Icon.ExtractAssociatedIcon(key)) bitmap = icon == null ? null : icon.ToBitmap(); }
-                catch (ArgumentException) { }
-                catch (System.ComponentModel.Win32Exception) { }
+                bitmap = LoadDockIcon(key);
                 icons[key] = bitmap;
             }
             if (bitmap != null)
             {
                 button.Text = "";
-                bool hover = false;
-                button.MouseEnter += delegate { hover = true; button.Invalidate(); };
-                button.MouseLeave += delegate { hover = false; button.Invalidate(); };
                 button.Paint += delegate(object sender, PaintEventArgs e)
                 {
-                    int size = hover ? 34 : 28;
-                    e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    e.Graphics.DrawImage(bitmap, new Rectangle((button.Width - size) / 2, (button.Height - size) / 2 - 2, size, size));
+                    e.Graphics.DrawImageUnscaled(bitmap, (button.Width - bitmap.Width) / 2, (button.Height - bitmap.Height) / 2 - 2);
                 };
             }
         }
-        if (matching.Count != 0)
-        {
-            button.Paint += delegate(object sender, PaintEventArgs e)
-            {
-                using (var mark = new SolidBrush(Accent))
-                    e.Graphics.FillEllipse(mark, (button.Width - 5) / 2, button.Height - 6, 5, 5);
-            };
-            button.AccessibleDescription = "Đang chạy";
-        }
+        button.Paint += DrawAppIndicator;
+        appButtons.Add(button, key);
         var menu = new ContextMenuStrip();
         menu.Opening += delegate
         {
@@ -562,18 +816,86 @@ sealed partial class Dock : Form
             {
                 menu.Items.Add("Mở cửa sổ mới", null, delegate { Launch(key); });
                 bool pinned = pins.Any(pin => Same(pin, key));
-                menu.Items.Add(pinned ? "Bỏ ghim" : "Ghim vào dock", null, delegate { ChangePin(key, pinned); });
+                if (!isExplorer) menu.Items.Add(pinned ? "Bỏ ghim" : "Ghim vào dock", null, delegate { ChangePin(key, pinned); });
             }
         };
         button.ContextMenuStrip = menu;
         button.Click += delegate
         {
-            var active = windows.Where(window => Same(Key(window), key)).ToList();
-            if (active.Count == 1) ActivateWindow(active[0].Handle);
-            else if (active.Count > 1) menu.Show(button, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
-            else if (launchable) Launch(key);
+            if (launcher != null && launcher.Visible) launcher.Hide();
+            RefreshApps(false);
+            var active = windows.Where(window => Same(Key(window), key)).OrderBy(window => window.Handle.ToInt64()).ToList();
+            if (active.Count == 0)
+            {
+                if (launchable) Launch(key);
+                return;
+            }
+            var pending = active.Find(window => attentionWindows.Contains(window.Handle));
+            if (pending != null)
+            {
+                ActivateWindow(pending.Handle);
+                RefreshAppIndicators();
+                return;
+            }
+            int selected = active.FindIndex(window => window.Handle == foregroundApp);
+            ActivateWindow(active[(selected + 1) % active.Count].Handle);
+            RefreshAppIndicators();
         };
         apps.Controls.Add(button);
+    }
+
+    void RequestAttention(IntPtr window)
+    {
+        if (trayAccess != null || attentionWindows.Contains(window) || window == Native.GetForegroundWindow()) return;
+        RefreshApps();
+        if (!windows.Any(item => item.Handle == window)) return;
+        if (attentionWindows.Add(window)) RevealDock();
+    }
+
+    void RefreshAppIndicators()
+    {
+        IntPtr foreground = Native.GetForegroundWindow();
+        if (foreground != IntPtr.Zero && Native.Owner(foreground) != processId)
+            foregroundApp = foreground;
+
+        if (attentionWindows.Count != 0)
+            attentionWindows.RemoveWhere(window => window == foregroundApp || !windows.Any(item => item.Handle == window));
+
+        appStates.Clear();
+        foreach (var window in windows)
+        {
+            string key = Key(window);
+            int state = attentionWindows.Contains(window.Handle) ? 3 : window.Handle == foregroundApp ? 2 : 1;
+            int previous;
+            appStates.TryGetValue(key, out previous);
+            if (state > previous) appStates[key] = state;
+        }
+        foreach (var entry in appButtons)
+        {
+            int state;
+            appStates.TryGetValue(entry.Value, out state);
+            string status = state == 3 ? "Cần xem" : state == 2 ? "Đang dùng" : state == 1 ? "Đang mở" : "Chưa mở";
+            var button = entry.Key;
+            if (button.AccessibleDescription == status) continue;
+            button.AccessibleDescription = status;
+            button.BackColor = state == 3 ? AttentionFill : state == 2 ? GlassHover : Color.Transparent;
+            tips.SetToolTip(button, button.AccessibleName + " · " + status);
+            button.Invalidate();
+        }
+    }
+
+    static void DrawAppIndicator(object sender, PaintEventArgs e)
+    {
+        var button = (Button)sender;
+        string status = button.AccessibleDescription;
+        bool attention = status == "Cần xem";
+        if (!attention && status != "Đang dùng" && status != "Đang mở") return;
+        bool focused = status == "Đang dùng";
+        int width = focused || attention ? 14 : 7;
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+        Color running = DarkPalette ? Color.FromArgb(126, 158, 195) : Color.FromArgb(75, 106, 143);
+        using (var mark = new SolidBrush(attention ? AttentionInk : focused ? ActiveInk : running))
+            e.Graphics.FillRectangle(mark, (button.Width - width) / 2, button.Height - 5, width, 3);
     }
 
     void RequestClose(AppWindow window)
@@ -587,13 +909,65 @@ sealed partial class Dock : Form
 
     static void ActivateWindow(IntPtr window)
     {
-        if (Native.IsIconic(window)) Native.ShowWindowAsync(window, 9);
+        if (!Native.IsIconic(window))
+        {
+            Native.SetForegroundWindow(window);
+            return;
+        }
+        Native.ShowWindowAsync(window, 9);
         Native.SetForegroundWindow(window);
+        var retry = new System.Windows.Forms.Timer { Interval = 120 };
+        IntPtr foreground = Native.GetForegroundWindow();
+        retry.Tick += delegate
+        {
+            retry.Dispose();
+            if (Native.GetForegroundWindow() == foreground && !Native.IsIconic(window))
+                Native.SetForegroundWindow(window);
+        };
+        retry.Start();
+    }
+
+    static Bitmap LoadDockIcon(string path)
+    {
+        using (var source = LoadFileIcon(path))
+        {
+            if (source == null) return null;
+            var icon = new Bitmap(DockIconSize, DockIconSize, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var graphics = Graphics.FromImage(icon))
+            {
+                graphics.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                graphics.DrawImage(source, new Rectangle(0, 0, icon.Width, icon.Height));
+            }
+
+            // The Dock is color-keyed, so semitransparent edges would blend with the key.
+            for (int y = 0; y < icon.Height; y++)
+            for (int x = 0; x < icon.Width; x++)
+            {
+                var pixel = icon.GetPixel(x, y);
+                if (pixel.A > 0 && pixel.A < 255)
+                    icon.SetPixel(x, y, pixel.A >= 112 ? Color.FromArgb(255, pixel) : Color.Transparent);
+            }
+            return icon;
+        }
+    }
+
+    static Bitmap LoadFileIcon(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        try { using (var icon = Icon.ExtractAssociatedIcon(path)) return icon == null ? null : icon.ToBitmap(); }
+        catch (ArgumentException) { return null; }
+        catch (System.ComponentModel.Win32Exception) { return null; }
     }
 
     void Launch(string path)
     {
-        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+        try
+        {
+            var start = new ProcessStartInfo(path) { UseShellExecute = true };
+            if (Same(path, ExplorerPath)) start.Arguments = "/e";
+            using (Process.Start(start)) { }
+        }
         catch (System.ComponentModel.Win32Exception error) { MessageBox.Show(this, error.Message, Text); }
     }
 

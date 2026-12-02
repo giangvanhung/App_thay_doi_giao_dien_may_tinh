@@ -9,26 +9,30 @@ using System.Windows.Forms;
 
 sealed partial class Dock
 {
-    static readonly Color Surface = Color.FromArgb(38, 39, 48);
-    static readonly Color Tile = Color.FromArgb(53, 55, 67);
-    static readonly Color HoverSurface = Color.FromArgb(71, 74, 88);
     static readonly Color Accent = Color.FromArgb(189, 209, 255);
-    static readonly Color Muted = Color.FromArgb(206, 210, 224);
     const int SearchHotkey = 1;
     bool shortcutRegistered;
+    int shellMessage;
     Launcher launcher;
 
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr window, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
+    [DllImport("user32.dll")] static extern bool RegisterShellHookWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool DeregisterShellHookWindow(IntPtr window);
 
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        int message = RegisterWindowMessage("SHELLHOOK");
+        if (message != 0 && RegisterShellHookWindow(Handle)) shellMessage = message;
         shortcutRegistered = RegisterHotKey(Handle, SearchHotkey, 0x4003, (uint)Keys.Space);
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
+        if (shellMessage != 0) DeregisterShellHookWindow(Handle);
+        shellMessage = 0;
         if (shortcutRegistered) UnregisterHotKey(Handle, SearchHotkey);
         shortcutRegistered = false;
         base.OnHandleDestroyed(e);
@@ -36,26 +40,152 @@ sealed partial class Dock
 
     protected override void WndProc(ref Message message)
     {
+        if (message.Msg == 0x001A && themeChoice == 0 && IsHandleCreated)
+            BeginInvoke((Action)ApplyPalette);
         if (message.Msg == 0x0312 && message.WParam.ToInt32() == SearchHotkey)
             OpenLauncher(0);
+        const int ShellFlash = 0x8006;
+        if (shellMessage != 0 && message.Msg == shellMessage && message.WParam.ToInt64() == ShellFlash)
+            RequestAttention(message.LParam);
         base.WndProc(ref message);
     }
 
     protected override void OnSizeChanged(EventArgs e)
     {
         base.OnSizeChanged(e);
-        if (Width < 40 || Height < 40) return;
-        const int diameter = 36;
-        using (var shape = new GraphicsPath())
+        RoundGlassPanel(this, EventArgs.Empty);
+    }
+
+    static void RoundGlassPanel(object sender, EventArgs e)
+    {
+        var panel = (Control)sender;
+        int width = panel.Width;
+        int height = panel.Height;
+        if (width < 8 || height < 8) return;
+        using (var shape = GlassOutline(new Rectangle(0, 0, width, height), panel is Button ? 28 : 48))
         {
-            shape.AddArc(0, 0, diameter, diameter, 180, 90);
-            shape.AddArc(Width - diameter, 0, diameter, diameter, 270, 90);
-            shape.AddArc(Width - diameter, Height - diameter, diameter, diameter, 0, 90);
-            shape.AddArc(0, Height - diameter, diameter, diameter, 90, 90);
-            shape.CloseFigure();
-            var old = Region;
-            Region = new Region(shape);
+            var old = panel.Region;
+            panel.Region = new Region(shape);
             if (old != null) old.Dispose();
+        }
+    }
+
+    static GraphicsPath GlassOutline(Rectangle bounds, int diameter = 48)
+    {
+        float radius = Math.Min(diameter, Math.Min(bounds.Width, bounds.Height)) / 2f;
+        float tangent = radius * 0.72f;
+        float l = bounds.Left, t = bounds.Top, r = bounds.Right, b = bounds.Bottom;
+        var shape = new GraphicsPath();
+        shape.AddBezier(l, t + radius, l, t + radius - tangent, l + radius - tangent, t, l + radius, t);
+        shape.AddBezier(r - radius, t, r - radius + tangent, t, r, t + radius - tangent, r, t + radius);
+        shape.AddBezier(r, b - radius, r, b - radius + tangent, r - radius + tangent, b, r - radius, b);
+        shape.AddBezier(l + radius, b, l + radius - tangent, b, l, b - radius + tangent, l, b - radius);
+        shape.CloseFigure();
+        return shape;
+    }
+
+    static void PaintGlassFrame(object sender, PaintEventArgs e)
+    {
+        var panel = (Control)sender;
+        if (panel.ClientSize.Width < 12 || panel.ClientSize.Height < 12) return;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var shadow = GlassOutline(new Rectangle(1, 3, panel.ClientSize.Width - 2, panel.ClientSize.Height - 4)))
+        using (var border = GlassOutline(new Rectangle(1, 1, panel.ClientSize.Width - 3, panel.ClientSize.Height - 4)))
+        using (var shadowPen = new Pen(Color.FromArgb(65, GlassInk), 2f))
+        using (var borderPen = new Pen(Color.FromArgb(195, Color.White)))
+        {
+            e.Graphics.DrawPath(shadowPen, shadow);
+            e.Graphics.DrawPath(borderPen, border);
+        }
+    }
+
+    sealed class GlassBackdrop : Form
+    {
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+
+        GlassBackdrop()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            ApplyPalette();
+            SizeChanged += RoundGlassPanel;
+            Paint += PaintGlassFrame;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                // Tool window, never takes focus.
+                parameters.ExStyle |= 0x08000080;
+                return parameters;
+            }
+        }
+
+        public void ApplyPalette()
+        {
+            BackColor = GlassSurface;
+            Opacity = DarkPalette ? 0.72 : GlassOpacity;
+            Invalidate();
+        }
+
+        static void PaintOutline(object sender, PaintEventArgs e)
+        {
+            var surface = (Form)sender;
+            var bounds = Rectangle.Inflate(surface.ClientRectangle, -2, -2);
+            if (bounds.Width < 8 || bounds.Height < 8) return;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var rim = GlassOutline(bounds))
+            using (var border = new Pen(DarkPalette ? Color.FromArgb(141, 153, 179) : Color.FromArgb(121, 137, 163), 1.25f))
+                e.Graphics.DrawPath(border, rim);
+        }
+
+        public static GlassBackdrop Attach(Form surface)
+        {
+            surface.Paint += PaintOutline;
+            var backdrop = new GlassBackdrop();
+            EventHandler sync = delegate
+            {
+                if (!surface.Visible)
+                {
+                    backdrop.Hide();
+                    return;
+                }
+                backdrop.Bounds = surface.Bounds;
+                if (!backdrop.Visible) backdrop.Show();
+                const uint noMoveSizeOrActivate = 0x0013;
+                SetWindowPos(backdrop.Handle, surface.Handle, 0, 0, 0, 0, noMoveSizeOrActivate);
+            };
+            backdrop.MouseUp += delegate(object sender, MouseEventArgs e)
+            {
+                Point screen = backdrop.PointToScreen(e.Location);
+                Control control = surface;
+                while (true)
+                {
+                    var child = control.GetChildAtPoint(control.PointToClient(screen), GetChildAtPointSkip.Invisible);
+                    if (child == null) break;
+                    control = child;
+                }
+                var button = control as Button;
+                if (e.Button == MouseButtons.Left && button != null && button.Enabled) button.PerformClick();
+                if (e.Button == MouseButtons.Right)
+                {
+                    var menu = control.ContextMenuStrip ?? surface.ContextMenuStrip;
+                    if (menu != null) menu.Show(screen);
+                }
+            };
+            surface.VisibleChanged += sync;
+            surface.LocationChanged += sync;
+            surface.SizeChanged += sync;
+            surface.Activated += sync;
+            surface.Disposed += delegate { backdrop.Dispose(); };
+            return backdrop;
         }
     }
 
@@ -65,6 +195,7 @@ sealed partial class Dock
         if (launcher == null || launcher.IsDisposed)
             launcher = new Launcher(this, section);
         else launcher.SelectSection(section);
+        launcher.PlaceAboveDock();
         if (!launcher.Visible) launcher.Show(this);
         launcher.Activate();
         launcher.FocusSearch();
@@ -81,6 +212,10 @@ sealed partial class Dock
         }
 
         readonly Dock dock;
+        readonly Timer pointerTimer = new Timer { Interval = 100 };
+        readonly System.Diagnostics.Stopwatch pointerAway = new System.Diagnostics.Stopwatch();
+        readonly Dictionary<string, Bitmap> fileIcons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+        bool pointerEntered;
         readonly TextBox query = new TextBox();
         readonly ListBox results = new ListBox();
         readonly Label status = new Label();
@@ -99,31 +234,42 @@ sealed partial class Dock
             dock = owner;
             Text = "WaveDock · Trình mở ứng dụng";
             StartPosition = FormStartPosition.Manual;
-            FormBorderStyle = FormBorderStyle.FixedToolWindow;
+            FormBorderStyle = FormBorderStyle.None;
+            SizeChanged += RoundGlassPanel;
+            Paint += PaintGlassFrame;
             ShowInTaskbar = false;
             TopMost = true;
-            BackColor = Surface;
-            ForeColor = Color.White;
+            BackColor = GlassSurface;
+            Opacity = 0.97;
+            ForeColor = GlassInk;
             Font = new Font("Segoe UI", 10);
             AutoScaleMode = AutoScaleMode.Dpi;
             KeyPreview = true;
             var area = Screen.FromControl(owner).WorkingArea;
-            ClientSize = new Size(Math.Min(648, area.Width - 24), Math.Min(428, Math.Max(290, owner.Top - area.Top - 40)));
-            Location = new Point(area.Left + (area.Width - Width) / 2, Math.Max(area.Top, owner.Top - Height - 12));
+            ClientSize = new Size(Math.Min(584, area.Width - 24), Math.Min(428, Math.Max(290, owner.Top - area.Top - 40)));
 
-            var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20, 14, 20, 12), RowCount = 6, ColumnCount = 1 };
-            foreach (int height in new[] { 36, 40, 56 }) grid.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+            var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 13, 18, 12), RowCount = 6, ColumnCount = 1 };
+            foreach (int height in new[] { 40, 40, 39 }) grid.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
             grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
-            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
             Controls.Add(grid);
-            heading.Font = new Font(Font.FontFamily, 16, FontStyle.Bold);
+            var header = new Panel { Dock = DockStyle.Fill };
+            heading.Font = new Font(Font.FontFamily, 15, FontStyle.Bold);
+            heading.TextAlign = ContentAlignment.MiddleLeft;
             heading.Dock = DockStyle.Fill;
-            grid.Controls.Add(heading, 0, 0);
+            var dismiss = new Button();
+            Configure(dismiss, "×", 34);
+            dismiss.Dock = DockStyle.Right;
+            dismiss.AccessibleName = "Đóng bảng ứng dụng";
+            dismiss.Click += delegate { Hide(); };
+            header.Controls.Add(heading);
+            header.Controls.Add(dismiss);
+            grid.Controls.Add(header, 0, 0);
             query.AccessibleName = "Tìm ứng dụng hoặc cửa sổ";
             query.Dock = DockStyle.Fill;
-            query.BackColor = Tile;
-            query.ForeColor = Color.White;
+            query.BackColor = DarkPalette ? GlassHover : Color.White;
+            query.ForeColor = GlassInk;
             query.Font = new Font(Font.FontFamily, 13);
             grid.Controls.Add(query, 0, 1);
 
@@ -133,36 +279,37 @@ sealed partial class Dock
             {
                 int index = i;
                 var button = sections[i] = new Button();
-                dock.Configure(button, labels[i], 104);
-                button.Height = 44;
+                Configure(button, labels[i], 87);
+                button.Height = 32;
                 button.Click += delegate { SelectSection(index); FocusSearch(); };
                 filters.Controls.Add(button);
             }
             grid.Controls.Add(filters, 0, 2);
 
             results.Dock = DockStyle.Fill;
-            results.BackColor = Tile;
-            results.ForeColor = Color.White;
+            results.BackColor = DarkPalette ? GlassSurface : Color.White;
+            results.ForeColor = GlassInk;
             results.BorderStyle = BorderStyle.None;
             results.IntegralHeight = false;
             results.DrawMode = DrawMode.OwnerDrawFixed;
-            results.ItemHeight = 38;
+            results.ItemHeight = 42;
             results.AccessibleName = "Kết quả tìm kiếm";
             results.DrawItem += DrawEntry;
             results.SelectedIndexChanged += delegate { UpdateActions(); };
             results.DoubleClick += delegate { OpenSelected(); };
             grid.Controls.Add(results, 0, 3);
             status.Dock = DockStyle.Fill;
-            status.ForeColor = Muted;
+            status.ForeColor = GlassInk;
             status.TextAlign = ContentAlignment.MiddleLeft;
             grid.Controls.Add(status, 0, 4);
 
             var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, FlowDirection = FlowDirection.RightToLeft };
-            dock.Configure(open, "Mở", 84);
-            open.Height = 44;
+            Configure(open, "Mở", 66);
+            open.Height = 32;
+            open.BackColor = GlassPressed;
             open.Click += delegate { OpenSelected(); };
-            dock.Configure(pin, "Ghim vào Dock", 126);
-            pin.Height = 44;
+            Configure(pin, "Ghim vào Dock", 112);
+            pin.Height = 32;
             pin.Click += delegate
             {
                 var entry = Selected;
@@ -172,15 +319,68 @@ sealed partial class Dock
                 results.Invalidate();
             };
             var browse = new Button();
-            dock.Configure(browse, "Chọn tệp…", 100);
-            browse.Height = 44;
+            Configure(browse, "Chọn tệp…", 88);
+            browse.Height = 32;
             browse.Click += delegate { dock.Browse(this); RefreshResults(); };
             actions.Controls.AddRange(new Control[] { open, pin, browse });
             grid.Controls.Add(actions, 0, 5);
             query.TextChanged += delegate { if (!changingSection) RefreshResults(); };
             KeyDown += HandleKeys;
+            pointerTimer.Tick += CheckPointer;
+            VisibleChanged += delegate
+            {
+                pointerEntered = Visible && PointerZone().Contains(Cursor.Position);
+                pointerAway.Reset();
+                pointerTimer.Enabled = Visible;
+                if (!Visible) ClearFileIcons();
+            };
             LoadCatalog();
             SelectSection(initialSection);
+        }
+
+        Rectangle PointerZone()
+        {
+            var zone = Rectangle.Union(Bounds, dock.Bounds);
+            if (dock.systemBar != null && dock.systemBar.Visible)
+                zone = Rectangle.Union(zone, dock.systemBar.Bounds);
+            return Rectangle.Inflate(zone, 8, 8);
+        }
+
+        void CheckPointer(object sender, EventArgs e)
+        {
+            if (PointerZone().Contains(Cursor.Position) || dock.ownedDialogOpen)
+            {
+                pointerEntered = true;
+                pointerAway.Reset();
+                return;
+            }
+            if (!pointerEntered) return;
+            if (!pointerAway.IsRunning) pointerAway.Start();
+            if (pointerAway.ElapsedMilliseconds >= 550) Hide();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                pointerTimer.Dispose();
+                ClearFileIcons();
+            }
+            base.Dispose(disposing);
+        }
+
+        void ClearFileIcons()
+        {
+            foreach (var bitmap in fileIcons.Values)
+                if (bitmap != null) bitmap.Dispose();
+            fileIcons.Clear();
+        }
+
+        public void PlaceAboveDock()
+        {
+            var area = Screen.FromControl(dock).WorkingArea;
+            int top = dock.systemBar != null && dock.systemBar.Visible ? dock.systemBar.Top : dock.Top;
+            Location = new Point(area.Left + (area.Width - Width) / 2, Math.Max(area.Top, top - Height - 8));
         }
 
         Entry Selected { get { return results.SelectedIndex < 0 ? null : visibleEntries[results.SelectedIndex]; } }
@@ -199,11 +399,9 @@ sealed partial class Dock
             finally { changingSection = false; }
             for (int i = 0; i < sections.Length; i++)
             {
-                sections[i].BackColor = i == value ? Accent : Tile;
-                sections[i].ForeColor = i == value ? Surface : Color.White;
-                sections[i].FlatAppearance.MouseOverBackColor = i == value ? Accent : HoverSurface;
-                sections[i].FlatAppearance.MouseDownBackColor = i == value ? Accent : HoverSurface;
-                sections[i].FlatAppearance.BorderColor = i == value ? Accent : Muted;
+                sections[i].BackColor = i == value ? GlassPressed : Color.Transparent;
+                sections[i].FlatAppearance.MouseOverBackColor = i == value ? Accent : GlassHover;
+                sections[i].FlatAppearance.MouseDownBackColor = i == value ? Accent : GlassHover;
                 sections[i].AccessibleDescription = i == value ? "Đang chọn" : "";
             }
             RefreshResults();
@@ -234,7 +432,7 @@ sealed partial class Dock
 
         Entry FileEntry(string path, string detail)
         {
-            return new Entry { Name = Path.GetFileNameWithoutExtension(path), Target = path, Detail = detail, Open = delegate { dock.Launch(path); } };
+            return new Entry { Name = Same(path, ExplorerPath) ? "File Explorer" : Path.GetFileNameWithoutExtension(path), Target = path, Detail = detail, Open = delegate { dock.Launch(path); } };
         }
 
         Entry Tool(string name, string command)
@@ -257,7 +455,7 @@ sealed partial class Dock
                 entries = new[] { Tool("Cài đặt Windows", "ms-settings:"), Tool("Cài đặt thanh tác vụ", "ms-settings:taskbar"), Tool("File Explorer", "explorer.exe"),
                     Tool("Trình quản lý tác vụ", "taskmgr.exe"), Tool("Máy tính", "calc.exe"), Tool("Bảng điều khiển", "control.exe") };
             else
-                entries = dock.pins.Select(path => FileEntry(path, "Đã ghim")).Concat(installed.OrderBy(entry => entry.Name))
+                entries = new[] { FileEntry(ExplorerPath, "File Explorer") }.Concat(dock.pins.Where(path => !Same(path, ExplorerPath)).Select(path => FileEntry(path, "Đã ghim"))).Concat(installed.OrderBy(entry => entry.Name))
                     .GroupBy(entry => entry.Name, StringComparer.CurrentCultureIgnoreCase).Select(group => group.First());
 
             string term = SearchKey(query.Text.Trim());
@@ -282,7 +480,7 @@ sealed partial class Dock
         {
             var entry = Selected;
             open.Enabled = entry != null;
-            pin.Enabled = entry != null && File.Exists(entry.Target);
+            pin.Enabled = entry != null && !Same(entry.Target, ExplorerPath) && File.Exists(entry.Target);
             pin.Text = pin.Enabled && dock.pins.Any(path => Same(path, entry.Target)) ? "Bỏ ghim" : "Ghim vào Dock";
         }
 
@@ -291,16 +489,35 @@ sealed partial class Dock
             if (e.Index < 0 || e.Index >= visibleEntries.Count) return;
             bool selected = (e.State & DrawItemState.Selected) != 0;
             var entry = visibleEntries[e.Index];
-            using (var brush = new SolidBrush(selected ? HoverSurface : Tile)) e.Graphics.FillRectangle(brush, e.Bounds);
+            using (var brush = new SolidBrush(selected ? GlassHover : results.BackColor)) e.Graphics.FillRectangle(brush, e.Bounds);
             var detail = dock.pins.Any(path => Same(path, entry.Target)) ? "Đã ghim" : entry.Detail;
-            var nameBounds = new Rectangle(e.Bounds.X + 12, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 112), e.Bounds.Height);
+            var badge = new Rectangle(e.Bounds.X + 10, e.Bounds.Y + 8, 26, 26);
+            Bitmap bitmap = null;
+            if (entry.Target != null && !fileIcons.TryGetValue(entry.Target, out bitmap))
+            {
+                if (fileIcons.Count >= 24) ClearFileIcons();
+                fileIcons[entry.Target] = bitmap = LoadFileIcon(entry.Target);
+            }
+            if (bitmap != null)
+            {
+                e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                e.Graphics.DrawImage(bitmap, badge);
+            }
+            else
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var fill = new SolidBrush(GlassSurface)) e.Graphics.FillEllipse(fill, badge);
+                var initial = string.IsNullOrEmpty(entry.Name) ? "?" : entry.Name.Substring(0, 1).ToUpperInvariant();
+                TextRenderer.DrawText(e.Graphics, initial, Font, badge, ActiveInk, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+            var nameBounds = new Rectangle(e.Bounds.X + 46, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 146), e.Bounds.Height);
             var detailBounds = new Rectangle(e.Bounds.Right - 96, e.Bounds.Y, 84, e.Bounds.Height);
             var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-            TextRenderer.DrawText(e.Graphics, entry.Name, Font, nameBounds, Color.White, flags);
-            TextRenderer.DrawText(e.Graphics, detail, Font, detailBounds, Muted, flags | TextFormatFlags.Right);
+            TextRenderer.DrawText(e.Graphics, entry.Name, Font, nameBounds, GlassInk, flags);
+            TextRenderer.DrawText(e.Graphics, detail, Font, detailBounds, GlassInk, flags | TextFormatFlags.Right);
             if (selected)
             {
-                using (var brush = new SolidBrush(Accent)) e.Graphics.FillRectangle(brush, e.Bounds.X, e.Bounds.Y + 7, 3, e.Bounds.Height - 14);
+                using (var brush = new SolidBrush(ActiveInk)) e.Graphics.FillRectangle(brush, e.Bounds.X, e.Bounds.Y + 7, 3, e.Bounds.Height - 14);
                 e.DrawFocusRectangle();
             }
         }
@@ -318,7 +535,7 @@ sealed partial class Dock
 
         void HandleKeys(object sender, KeyEventArgs e)
         {
-            if (e.KeyCode == Keys.Escape) Close();
+            if (e.KeyCode == Keys.Escape) Hide();
             else if (e.KeyCode == Keys.Enter && (query.Focused || results.Focused)) OpenSelected();
             else if (query.Focused && (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up) && results.Items.Count > 0)
                 results.SelectedIndex = Math.Max(0, Math.Min(results.Items.Count - 1, results.SelectedIndex + (e.KeyCode == Keys.Down ? 1 : -1)));
@@ -330,8 +547,8 @@ sealed partial class Dock
         {
             var entry = Selected;
             if (entry == null) return;
+            Hide();
             entry.Open();
-            Close();
         }
     }
 }
