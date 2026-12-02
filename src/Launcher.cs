@@ -9,11 +9,11 @@ using System.Windows.Forms;
 
 sealed partial class Dock
 {
-    static readonly Color Surface = Color.FromArgb(17, 28, 38);
-    static readonly Color Tile = Color.FromArgb(31, 46, 59);
-    static readonly Color HoverSurface = Color.FromArgb(43, 66, 77);
-    static readonly Color Accent = Color.FromArgb(103, 232, 205);
-    static readonly Color Muted = Color.FromArgb(178, 197, 207);
+    static readonly Color Surface = Color.FromArgb(38, 39, 48);
+    static readonly Color Tile = Color.FromArgb(53, 55, 67);
+    static readonly Color HoverSurface = Color.FromArgb(71, 74, 88);
+    static readonly Color Accent = Color.FromArgb(189, 209, 255);
+    static readonly Color Muted = Color.FromArgb(206, 210, 224);
     const int SearchHotkey = 1;
     bool shortcutRegistered;
     Launcher launcher;
@@ -61,6 +61,7 @@ sealed partial class Dock
 
     void OpenLauncher(int section)
     {
+        if (!Visible) RevealDock();
         if (launcher == null || launcher.IsDisposed)
             launcher = new Launcher(this, section);
         else launcher.SelectSection(section);
@@ -83,6 +84,9 @@ sealed partial class Dock
         readonly TextBox query = new TextBox();
         readonly ListBox results = new ListBox();
         readonly Label status = new Label();
+        readonly Label heading = new Label();
+        readonly string[] searches = { "", "", "" };
+        bool changingSection;
         readonly Button[] sections = new Button[3];
         readonly Button pin = new Button();
         readonly Button open = new Button();
@@ -113,7 +117,9 @@ sealed partial class Dock
             grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
             Controls.Add(grid);
-            grid.Controls.Add(new Label { Text = "Tìm và mở", Font = new Font(Font.FontFamily, 16, FontStyle.Bold), Dock = DockStyle.Fill }, 0, 0);
+            heading.Font = new Font(Font.FontFamily, 16, FontStyle.Bold);
+            heading.Dock = DockStyle.Fill;
+            grid.Controls.Add(heading, 0, 0);
             query.AccessibleName = "Tìm ứng dụng hoặc cửa sổ";
             query.Dock = DockStyle.Fill;
             query.BackColor = Tile;
@@ -171,7 +177,7 @@ sealed partial class Dock
             browse.Click += delegate { dock.Browse(this); RefreshResults(); };
             actions.Controls.AddRange(new Control[] { open, pin, browse });
             grid.Controls.Add(actions, 0, 5);
-            query.TextChanged += delegate { RefreshResults(); };
+            query.TextChanged += delegate { if (!changingSection) RefreshResults(); };
             KeyDown += HandleKeys;
             LoadCatalog();
             SelectSection(initialSection);
@@ -183,10 +189,20 @@ sealed partial class Dock
 
         public void SelectSection(int value)
         {
+            searches[section] = query.Text;
             section = value;
+            if (value == 1) dock.RefreshApps();
+            heading.Text = new[] { "Tìm ứng dụng", "Cửa sổ đang mở", "Công cụ Windows" }[section];
+            query.AccessibleName = heading.Text;
+            changingSection = true;
+            try { query.Text = searches[section]; }
+            finally { changingSection = false; }
             for (int i = 0; i < sections.Length; i++)
             {
-                sections[i].BackColor = i == value ? Color.FromArgb(22, 72, 74) : Tile;
+                sections[i].BackColor = i == value ? Accent : Tile;
+                sections[i].ForeColor = i == value ? Surface : Color.White;
+                sections[i].FlatAppearance.MouseOverBackColor = i == value ? Accent : HoverSurface;
+                sections[i].FlatAppearance.MouseDownBackColor = i == value ? Accent : HoverSurface;
                 sections[i].FlatAppearance.BorderColor = i == value ? Accent : Muted;
                 sections[i].AccessibleDescription = i == value ? "Đang chọn" : "";
             }
@@ -287,6 +303,17 @@ sealed partial class Dock
                 using (var brush = new SolidBrush(Accent)) e.Graphics.FillRectangle(brush, e.Bounds.X, e.Bounds.Y + 7, 3, e.Bounds.Height - 14);
                 e.DrawFocusRectangle();
             }
+        }
+
+        protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.Tab) || keyData == (Keys.Control | Keys.Shift | Keys.Tab))
+            {
+                SelectSection((section + ((keyData & Keys.Shift) != 0 ? 2 : 1)) % sections.Length);
+                FocusSearch();
+                return true;
+            }
+            return base.ProcessCmdKey(ref message, keyData);
         }
 
         void HandleKeys(object sender, KeyEventArgs e)

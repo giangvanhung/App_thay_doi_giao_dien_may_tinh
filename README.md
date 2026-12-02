@@ -1,13 +1,17 @@
 # WaveDock
 
-Dock desktop cho Windows 10. Thoát phiên bản đang chạy trước khi mở `dist/WaveDock-v2.exe`.
+Dock desktop cho Windows 10. Thoát phiên bản đang chạy trước khi mở `dist/WaveDock-v8.exe`.
 
 | Đường dẫn | Nội dung |
 | --- | --- |
-| `dist/WaveDock-v2.exe` | Bản chạy 32-bit dùng hằng ngày |
+| `dist/WaveDock-v8.exe` | Bản chạy 32-bit dùng hằng ngày |
 | `src/WaveDock.cs` | Thanh Dock, chuyển cửa sổ và tiến trình theo dõi thanh tác vụ |
 | `src/Launcher.cs` | Tìm ứng dụng, cửa sổ và công cụ Windows |
+| `src/SystemBar.cs` | Cụm điều khiển Windows ở góc trên phải |
+| `src/StartupSettings.cs` | Tùy chọn đăng nhập và lối tắt Startup |
 | `docs/USER-GUIDE.md` | Cách dùng và khôi phục thanh tác vụ |
 | `Build.cmd` | Biên dịch bản chạy bằng .NET Framework trên Windows |
+
+Các bản build mới trong `dist/` được bỏ qua khi thêm tệp vào Git. Chạy `Build.cmd` để tạo bản chạy sau khi clone.
 
 Bản cũ nằm trong `dist/legacy/WaveDock.exe`.
