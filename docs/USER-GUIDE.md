@@ -1,6 +1,6 @@
 # WaveDock
 
-WaveDock là app desktop cho Windows 10. Mở `dist/WaveDock-v31.exe` rồi bấm biểu tượng màn hình ở bên phải Dock để tạm ẩn thanh tác vụ trên màn hình chính. Explorer tiếp tục quản lý desktop và thư mục.
+WaveDock là app desktop cho Windows 10. Mở `dist/WaveDock-v40.exe` rồi bấm biểu tượng màn hình ở bên phải Dock để tạm ẩn thanh tác vụ trên màn hình chính. Explorer tiếp tục quản lý desktop và thư mục.
 
 - Khi đã bật Dock, rời chuột khỏi thanh để tự ẩn. Đưa chuột sát mép dưới, ở vùng giữa màn hình, để gọi Dock lại. Menu chuột phải trên nền Dock có tùy chọn **Ghim Dock luôn hiện**.
 - Bấm **Ứng dụng** hoặc **Ctrl+Alt+Space** để tìm. Dùng ↑ ↓ chọn kết quả, Enter để mở và Esc để đóng.

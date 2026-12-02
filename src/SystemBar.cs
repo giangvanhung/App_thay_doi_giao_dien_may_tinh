@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -27,6 +28,7 @@ sealed partial class Dock
     {
         if (systemBar == null) systemBar = new SystemBar(this);
         systemBar.RefreshStatus();
+        systemBar.RefreshNetwork();
         systemBar.PlaceAboveDock();
         if (Visible && !systemBar.Visible) systemBar.Show();
     }
@@ -93,6 +95,8 @@ sealed partial class Dock
         readonly Dock dock;
         readonly FlowLayoutPanel controls;
         readonly GlassBackdrop backdrop;
+        readonly Button network;
+        string networkPage = "ms-settings:network-status";
         readonly Button clock;
         readonly Button battery;
         readonly Button trayButton;
@@ -122,7 +126,8 @@ sealed partial class Dock
             AutoScaleMode = AutoScaleMode.Dpi;
             controls = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Padding = new Padding(5, 3, 5, 3) };
             Controls.Add(controls);
-            controls.Controls.Add(CreateButton("\uE701", "Cài đặt mạng Wi-Fi", delegate { dock.Launch("ms-settings:network-wifi"); }));
+            network = CreateButton("\uE968", "Cài đặt mạng", delegate { RefreshNetwork(); dock.Launch(networkPage); });
+            controls.Controls.Add(network);
             controls.Controls.Add(CreateButton("\uE702", "Thiết bị Bluetooth", delegate { dock.Launch("ms-settings:bluetooth"); }));
             controls.Controls.Add(CreateButton("\uE767", "Bộ trộn âm lượng Windows", delegate { dock.Launch("sndvol.exe"); }));
             var keyboard = CreateButton("\uE765", "Bộ gõ và bàn phím", null);
@@ -164,7 +169,6 @@ sealed partial class Dock
                 const int ToolWindow = 0x00000080;
                 const int AppWindow = 0x00040000;
                 var parameters = base.CreateParams;
-                parameters.ClassStyle |= 0x00020000; // CS_DROPSHADOW
                 parameters.ExStyle = (parameters.ExStyle | ToolWindow) & ~AppWindow;
                 return parameters;
             }
@@ -179,7 +183,7 @@ sealed partial class Dock
             button.Tag = glyph;
             button.Font = iconFont;
             button.AccessibleName = accessibleName;
-            button.Paint += DrawSystemGlyph;
+            button.OverlayPaint += DrawSystemGlyph;
             hints.SetToolTip(button, accessibleName);
             if (action != null) button.Click += delegate { action(); };
             return button;
@@ -192,6 +196,7 @@ sealed partial class Dock
             if (time != lastTime)
             {
                 lastTime = time;
+                if (Visible) RefreshNetwork();
                 clock.AccessibleName = time + " · " + now.ToString("dd/MM/yyyy") + " · Mở thông báo Windows";
                 hints.SetToolTip(clock, clock.AccessibleName);
                 var status = SystemInformation.PowerStatus;
@@ -210,6 +215,42 @@ sealed partial class Dock
                 }
             }
 
+        }
+
+        public void RefreshNetwork()
+        {
+            bool wifi = false, ethernet = false, ethernetWithGateway = false;
+            try
+            {
+                foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    switch (adapter.NetworkInterfaceType)
+                    {
+                        case NetworkInterfaceType.Wireless80211:
+                            wifi = true;
+                            break;
+                        case NetworkInterfaceType.Ethernet:
+                        case NetworkInterfaceType.Ethernet3Megabit:
+                        case NetworkInterfaceType.FastEthernetFx:
+                        case NetworkInterfaceType.FastEthernetT:
+                        case NetworkInterfaceType.GigabitEthernet:
+                            ethernet = true;
+                            if (adapter.OperationalStatus == OperationalStatus.Up && adapter.GetIPProperties().GatewayAddresses.Count > 0)
+                                ethernetWithGateway = true;
+                            break;
+                    }
+                }
+            }
+            catch (NetworkInformationException) { }
+
+            bool wired = ethernetWithGateway || (ethernet && !wifi);
+            string name = wired ? "Cài đặt Ethernet (LAN)" : wifi ? "Cài đặt Wi-Fi" : "Cài đặt mạng";
+            networkPage = "ms-settings:network-" + (wired ? "ethernet" : wifi ? "wifi" : "status");
+            if (network.AccessibleName == name) return;
+            network.AccessibleName = name;
+            network.Tag = wired ? "\uE839" : wifi ? "\uE701" : "\uE968";
+            hints.SetToolTip(network, name);
+            network.Invalidate();
         }
 
         public void ApplyPalette()

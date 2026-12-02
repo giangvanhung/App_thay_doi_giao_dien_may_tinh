@@ -189,7 +189,7 @@ sealed partial class Dock : Form
     static bool DarkPalette;
     int themeChoice;
     readonly GlassBackdrop backdrop;
-    readonly Button gear = new DockButton();
+    readonly DockButton gear = new DockButton();
     readonly Font gearFont = new Font("Segoe MDL2 Assets", 12);
 
     sealed class AppWindow
@@ -201,7 +201,7 @@ sealed partial class Dock : Form
     }
 
     readonly FlowLayoutPanel apps = new FlowLayoutPanel();
-    readonly Button mode = new DockButton();
+    readonly DockButton mode = new DockButton();
     readonly System.Windows.Forms.Timer edgeTimer = new System.Windows.Forms.Timer();
     readonly Stopwatch pointerDwell = new Stopwatch();
     bool autoHide = true;
@@ -252,7 +252,7 @@ sealed partial class Dock : Form
 
         Configure(mode, "", 44);
         mode.FlatAppearance.BorderSize = 0;
-        mode.Paint += DrawModeIcon;
+        mode.OverlayPaint += DrawModeIcon;
         UpdateModeButton();
         mode.Dock = DockStyle.Right;
         mode.Click += delegate { Toggle(); };
@@ -261,7 +261,7 @@ sealed partial class Dock : Form
         apps.AutoScroll = true;
         Configure(gear, "", 40);
         gear.Tag = "\uE713";
-        gear.Paint += DrawSystemGlyph;
+        gear.OverlayPaint += DrawSystemGlyph;
         gear.Font = gearFont;
         gear.Dock = DockStyle.Right;
         ConfigureBackgroundAppsMenu();
@@ -505,16 +505,6 @@ sealed partial class Dock : Form
         PlaceDock();
     }
 
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            parameters.ClassStyle |= 0x00020000; // CS_DROPSHADOW
-            return parameters;
-        }
-    }
-
     protected override bool ShowWithoutActivation { get { return true; } }
 
     void RevealDock()
@@ -648,12 +638,53 @@ sealed partial class Dock : Form
 
     sealed class DockButton : Button
     {
+        bool pointerFocus;
+        public event PaintEventHandler OverlayPaint;
+
+        public void MarkPointerFocus()
+        {
+            pointerFocus = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            MarkPointerFocus();
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            pointerFocus = false;
+            Invalidate();
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            pointerFocus = false;
+            base.OnLostFocus(e);
+        }
         protected override bool ShowFocusCues { get { return false; } }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (OverlayPaint == null) base.OnPaintBackground(e);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
-            if (!Focused || !base.ShowFocusCues || Width < 8 || Height < 8) return;
+            if (OverlayPaint == null) base.OnPaint(e);
+            else
+            {
+                using (var background = new SolidBrush(GlassKey))
+                    e.Graphics.FillRectangle(background, e.ClipRectangle);
+                if (Text.Length != 0)
+                    TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                OverlayPaint(this, e);
+            }
+            if (pointerFocus || !Focused || !base.ShowFocusCues || Width < 8 || Height < 8) return;
             using (var pen = new Pen(ActiveInk))
             using (var outline = GlassOutline(Rectangle.Inflate(ClientRectangle, -3, -3), 22))
                 e.Graphics.DrawPath(pen, outline);
@@ -665,7 +696,13 @@ sealed partial class Dock : Form
         var button = (Button)sender;
         var glyph = button.Tag as string;
         if (string.IsNullOrEmpty(glyph)) return;
-        e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
+        var tile = new Rectangle((button.Width - 24) / 2, (button.Height - 22) / 2, 24, 22);
+        Color background = button.BackColor.A == 0 ? GlassSurface : button.BackColor;
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+        using (var edge = GlassOutline(tile, 10))
+        using (var fill = new SolidBrush(background))
+            e.Graphics.FillPath(fill, edge);
+        e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
         using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
         using (var brush = new SolidBrush(button.ForeColor))
             e.Graphics.DrawString(glyph, button.Font, brush, button.ClientRectangle, format);
@@ -684,8 +721,8 @@ sealed partial class Dock : Form
         var button = (Button)sender;
         int x = (button.Width - 18) / 2;
         int y = (button.Height - 18) / 2;
-        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        using (var pen = new Pen(button.ForeColor, 1.5f))
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+        using (var pen = new Pen(button.ForeColor, 1f))
         {
             for (int row = 0; row < 2; row++)
                 for (int column = 0; column < 2; column++)
@@ -748,7 +785,7 @@ sealed partial class Dock : Form
             var search = new DockButton { Name = "SearchApps" };
             Configure(search, "", 44);
             search.AccessibleName = "Tìm ứng dụng";
-            search.Paint += DrawLauncherIcon;
+            search.OverlayPaint += DrawLauncherIcon;
             tips.SetToolTip(search, shortcutRegistered ? "Tìm ứng dụng (Ctrl+Alt+Space)" : "Tìm ứng dụng");
             var searchMenu = new ContextMenuStrip();
             searchMenu.Items.Add("Ghim ứng dụng…", null, delegate { Browse(); });
@@ -787,9 +824,19 @@ sealed partial class Dock : Form
             if (bitmap != null)
             {
                 button.Text = "";
-                button.Paint += delegate(object sender, PaintEventArgs e)
+                button.OverlayPaint += delegate(object sender, PaintEventArgs e)
                 {
-                    e.Graphics.DrawImageUnscaled(bitmap, (button.Width - bitmap.Width) / 2, (button.Height - bitmap.Height) / 2 - 2);
+                    int x = (button.Width - bitmap.Width) / 2;
+                    int y = (button.Height - bitmap.Height) / 2 - 2;
+                    // Blend soft icon edges against a real color instead of the window's transparency key.
+                    var tile = Rectangle.Inflate(new Rectangle(x, y, bitmap.Width, bitmap.Height), 2, 1);
+                    string status = button.AccessibleDescription;
+                    Color background = status == "Cần xem" ? AttentionFill : status == "Đang dùng" ? GlassHover : GlassSurface;
+                    e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+                    using (var shape = GlassOutline(tile, 10))
+                    using (var fill = new SolidBrush(background))
+                        e.Graphics.FillPath(fill, shape);
+                    e.Graphics.DrawImageUnscaled(bitmap, x, y);
                 };
             }
         }
@@ -878,7 +925,6 @@ sealed partial class Dock : Form
             var button = entry.Key;
             if (button.AccessibleDescription == status) continue;
             button.AccessibleDescription = status;
-            button.BackColor = state == 3 ? AttentionFill : state == 2 ? GlassHover : Color.Transparent;
             tips.SetToolTip(button, button.AccessibleName + " · " + status);
             button.Invalidate();
         }
@@ -940,24 +986,35 @@ sealed partial class Dock : Form
                 graphics.DrawImage(source, new Rectangle(0, 0, icon.Width, icon.Height));
             }
 
-            // The Dock is color-keyed, so semitransparent edges would blend with the key.
-            for (int y = 0; y < icon.Height; y++)
-            for (int x = 0; x < icon.Width; x++)
-            {
-                var pixel = icon.GetPixel(x, y);
-                if (pixel.A > 0 && pixel.A < 255)
-                    icon.SetPixel(x, y, pixel.A >= 112 ? Color.FromArgb(255, pixel) : Color.Transparent);
-            }
             return icon;
         }
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ShellFileInfo
+    {
+        public IntPtr Icon;
+        public int IconIndex;
+        public uint Attributes;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string DisplayName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string TypeName;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SHGetFileInfo(string path, uint attributes, out ShellFileInfo info, uint size, uint flags);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+
     static Bitmap LoadFileIcon(string path)
     {
         if (string.IsNullOrEmpty(path)) return null;
-        try { using (var icon = Icon.ExtractAssociatedIcon(path)) return icon == null ? null : icon.ToBitmap(); }
+        ShellFileInfo info;
+        const uint getIcon = 0x100;
+        SHGetFileInfo(path, 0, out info, (uint)Marshal.SizeOf(typeof(ShellFileInfo)), getIcon);
+        if (info.Icon == IntPtr.Zero) return null;
+        try { using (var icon = Icon.FromHandle(info.Icon)) return icon.ToBitmap(); }
         catch (ArgumentException) { return null; }
         catch (System.ComponentModel.Win32Exception) { return null; }
+        finally { DestroyIcon(info.Icon); }
     }
 
     void Launch(string path)
